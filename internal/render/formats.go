@@ -101,6 +101,9 @@ func WriteSARIF(w io.Writer, rep model.Report, version string) error {
 	if results == nil {
 		results = []result{}
 	}
+	if rules == nil {
+		rules = []rule{} // SARIF declares rules as an array; null fails validation
+	}
 	doc := map[string]any{
 		"version": "2.1.0",
 		"$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -185,6 +188,10 @@ func xmlEscape(s string) string {
 		case '"':
 			out += "&quot;"
 		default:
+			// XML 1.0 forbids raw control chars; one byte makes the document unparseable.
+			if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+				continue
+			}
 			out += string(r)
 		}
 	}

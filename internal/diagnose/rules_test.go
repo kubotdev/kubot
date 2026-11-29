@@ -64,6 +64,58 @@ func TestOOMKilled(t *testing.T) {
 	}
 }
 
+// An init container crashlooping leaves ContainerStatuses empty: report it.
+func TestCrashLoop_initContainer(t *testing.T) {
+	p := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "migrate-abc", Namespace: "default"},
+		Spec:       corev1.PodSpec{InitContainers: []corev1.Container{{Name: "migrate", Image: "x"}}},
+		Status: corev1.PodStatus{
+			Phase: "Pending",
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name:         "migrate",
+				RestartCount: 4,
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff", Message: "back-off 40s restarting failed container"},
+				},
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"},
+				},
+			}},
+		},
+	}
+	got := PodCrashLoopRule{}.Run(&k8s.Snapshot{Pods: []corev1.Pod{p}})
+	if len(got) != 1 || got[0].Reason != "pod_crashloop_backoff" {
+		t.Fatalf("init container crashloop must be reported, got %+v", got)
+	}
+}
+
+func TestOOMKilled_initContainer(t *testing.T) {
+	p := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "migrate-abc", Namespace: "default"},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{
+			Name: "migrate", Image: "x",
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
+			},
+		}}},
+		Status: corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name: "migrate",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"},
+				},
+			}},
+		},
+	}
+	got := PodOOMKilledRule{}.Run(&k8s.Snapshot{Pods: []corev1.Pod{p}})
+	if len(got) != 1 || got[0].Reason != "pod_oom_killed" {
+		t.Fatalf("init container OOM must be reported, got %+v", got)
+	}
+	if got[0].Evidence["memory_limit"] != "128Mi" {
+		t.Fatalf("init container limit must be found, got %+v", got[0].Evidence)
+	}
+}
+
 func TestImagePull(t *testing.T) {
 	p := crashPod()
 	p.Status.ContainerStatuses[0].State.Waiting = &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "Back-off pulling image"}
@@ -198,6 +250,26 @@ func TestProbeReadyPodIgnored(t *testing.T) {
 	}
 }
 
+// Succeeded pods report Ready=False on termination; probe events outlive them.
+func TestProbeSucceededPodSilent(t *testing.T) {
+	p := crashPod()
+	p.Status.ContainerStatuses[0].State.Waiting = nil
+	p.Status.Phase = corev1.PodSucceeded
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+	ev := corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "default"},
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: p.Name, Namespace: "default"},
+		Type:           "Warning",
+		Reason:         "Unhealthy",
+		Message:        "Readiness probe failed: connection refused",
+		Count:          12,
+	}
+	s := &k8s.Snapshot{Pods: []corev1.Pod{p}, Events: []corev1.Event{ev}}
+	if got := (PodProbeFailingRule{}).Run(s); len(got) != 0 {
+		t.Fatalf("succeeded pod must be silent, got %+v", got)
+	}
+}
+
 func TestProbeTransientIgnored(t *testing.T) {
 	p := crashPod()
 	p.Status.ContainerStatuses[0].State.Waiting = nil
@@ -244,6 +316,45 @@ func TestDeploymentUnavailable(t *testing.T) {
 	f := DeploymentUnavailableRule{}.Run(s)
 	if len(f) != 1 || f[0].Reason != "deployment_unavailable" {
 		t.Fatalf("expected deployment_unavailable, got %+v", f)
+	}
+}
+
+// Same name in two namespaces: each counts only its own failing pods.
+func TestDeploymentUnavailable_crossNamespaceEvidence(t *testing.T) {
+	rep := int32(2)
+	dep := func(ns string) appsv1.Deployment {
+		return appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns},
+			Spec:       appsv1.DeploymentSpec{Replicas: &rep},
+			Status:     appsv1.DeploymentStatus{UnavailableReplicas: 2},
+		}
+	}
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-6d8f9c-a1", Namespace: "prod",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-6d8f9c"}},
+		},
+		Status: corev1.PodStatus{Phase: "Pending"},
+	}
+	s := &k8s.Snapshot{
+		Deployments: []appsv1.Deployment{dep("prod"), dep("staging")},
+		Pods:        []corev1.Pod{pod},
+	}
+	got := DeploymentUnavailableRule{}.Run(s)
+	if len(got) != 2 {
+		t.Fatalf("both deployments are unavailable, got %+v", got)
+	}
+	for _, f := range got {
+		switch f.Namespace {
+		case "prod":
+			if f.Evidence["failing_pods"] != 1 {
+				t.Fatalf("prod must count its own failing pod: %+v", f.Evidence)
+			}
+		case "staging":
+			if _, ok := f.Evidence["failing_pods"]; ok {
+				t.Fatalf("staging must not inherit prod's failing pods: %+v", f.Evidence)
+			}
+		}
 	}
 }
 
@@ -505,6 +616,43 @@ func TestDeploymentResourceRisk(t *testing.T) {
 	}
 }
 
+// Same name in two namespaces: only this namespace's pods count.
+func TestDeploymentResourceRisk_crossNamespace(t *testing.T) {
+	mk := func(ns, name string, withLimit bool) corev1.Pod {
+		p := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: ns,
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-6d8f9c"}},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "x"}}},
+		}
+		if withLimit {
+			p.Spec.Containers[0].Resources.Limits =
+				corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}
+		}
+		return p
+	}
+	s := &k8s.Snapshot{
+		Pods: []corev1.Pod{
+			mk("prod", "web-6d8f9c-a1", false),
+			mk("prod", "web-6d8f9c-a2", false),
+			mk("staging", "web-6d8f9c-b1", true),
+			mk("staging", "web-6d8f9c-b2", true),
+		},
+		Deployments: []appsv1.Deployment{
+			{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "prod"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "staging"}},
+		},
+	}
+	got := (DeploymentResourceRiskRule{}).Run(s)
+	if len(got) != 1 {
+		t.Fatalf("only prod has bare pods, got %+v", got)
+	}
+	if got[0].Namespace != "prod" || got[0].Message != "2/2 pod(s) run without a memory limit" {
+		t.Fatalf("denominator must be namespace-local, got %s: %q", got[0].Namespace, got[0].Message)
+	}
+}
+
 func TestClusterScheduling(t *testing.T) {
 	s := &k8s.Snapshot{Nodes: []corev1.Node{
 		{
@@ -630,6 +778,21 @@ func TestIngressUnknownClass(t *testing.T) {
 	if got := (IngressClassRule{}).Run(s2); len(got) != 0 {
 		t.Fatalf("default class present must be silent, got %+v", got)
 	}
+	// Legacy ingresses pick the class with the deprecated annotation.
+	s3 := &k8s.Snapshot{
+		Ingresses: []networkingv1.Ingress{*ing},
+		IngressClasses: []networkingv1.IngressClass{{
+			ObjectMeta: metav1.ObjectMeta{Name: "nginx"},
+		}},
+	}
+	s3.Ingresses[0].Annotations = map[string]string{"kubernetes.io/ingress.class": "nginx"}
+	if got := (IngressClassRule{}).Run(s3); len(got) != 0 {
+		t.Fatalf("installed class via annotation must be silent, got %+v", got)
+	}
+	s3.Ingresses[0].Annotations = map[string]string{"kubernetes.io/ingress.class": "ghost"}
+	if got := (IngressClassRule{}).Run(s3); len(got) != 1 {
+		t.Fatalf("missing class via annotation must be reported, got %+v", got)
+	}
 }
 
 func TestIngressTLSSecretMissing(t *testing.T) {
@@ -651,7 +814,13 @@ func failedJob() batchv1.Job {
 	return batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"},
 		Spec:       batchv1.JobSpec{BackoffLimit: &backoff},
-		Status:     batchv1.JobStatus{Failed: 2},
+		Status: batchv1.JobStatus{
+			Failed: 2,
+			Conditions: []batchv1.JobCondition{{
+				Type: batchv1.JobFailed, Status: corev1.ConditionTrue,
+				LastProbeTime: metav1.Now(),
+			}},
+		},
 	}
 }
 
@@ -666,6 +835,13 @@ func TestJobFailed(t *testing.T) {
 	s.Jobs = []batchv1.Job{active}
 	if got := (JobFailedRule{}).Run(s); len(got) != 0 {
 		t.Fatalf("active job must be silent, got %+v", got)
+	}
+	// One failure, no JobFailed condition yet: it would recover on its own.
+	retrying := failedJob()
+	retrying.Status = batchv1.JobStatus{Failed: 1}
+	s.Jobs = []batchv1.Job{retrying}
+	if got := (JobFailedRule{}).Run(s); len(got) != 0 {
+		t.Fatalf("job between retries must be silent, got %+v", got)
 	}
 }
 
@@ -688,6 +864,14 @@ func TestCronJobFailing(t *testing.T) {
 	s.CronJobs = []batchv1.CronJob{ok}
 	if got := (CronJobFailingRule{}).Run(s); len(got) != 0 {
 		t.Fatalf("recovered cronjob must be silent, got %+v", got)
+	}
+	// A success older than the failure does not clear it.
+	before := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	stale := cj
+	stale.Status.LastSuccessfulTime = &before
+	s.CronJobs = []batchv1.CronJob{stale}
+	if got := (CronJobFailingRule{}).Run(s); len(got) != 1 {
+		t.Fatalf("stale success must not clear a later failure, got %+v", got)
 	}
 }
 

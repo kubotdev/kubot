@@ -20,6 +20,10 @@ func (PodProbeFailingRule) Name() string { return "pod_probe_failing" }
 func (PodProbeFailingRule) Run(s *k8s.Snapshot) []model.Finding {
 	var out []model.Finding
 	for _, pod := range s.Pods {
+		// kubelet marks succeeded pods Ready=False; old probe events outlive them.
+		if pod.Status.Phase == corev1.PodSucceeded {
+			continue
+		}
 		if podReady(&pod) {
 			continue
 		}

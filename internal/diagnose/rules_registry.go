@@ -40,6 +40,12 @@ func DefaultRules() []Rule {
 	}
 }
 
+// Every subsystem the rules read — `checked` must not claim fewer.
 func CheckedSubsystems() []string {
-	return []string{"pods", "deployments", "statefulsets", "daemonsets", "services", "ingresses", "jobs", "nodes", "events"}
+	return []string{
+		"pods", "deployments", "replicasets", "statefulsets", "daemonsets",
+		"services", "endpointslices", "ingresses", "ingressclasses",
+		"jobs", "cronjobs", "nodes", "events", "secrets", "configmaps",
+		"serviceaccounts", "pvcs", "hpas", "pdbs",
+	}
 }

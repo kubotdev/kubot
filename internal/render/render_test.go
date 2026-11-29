@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"strings"
 	"testing"
 
@@ -50,6 +51,48 @@ func TestPrintReport_JSONMatchesSchemaShape(t *testing.T) {
 	}
 	if decoded["status"] != "critical" {
 		t.Fatalf("status missing: %+v", decoded)
+	}
+}
+
+// A nil Issues slice must still serialize as an array, per the schema.
+func TestPrintReport_JSONNilIssuesIsArray(t *testing.T) {
+	rep := testReport()
+	rep.Issues = nil
+	var buf bytes.Buffer
+	if err := PrintReport(&buf, rep, Options{JSON: true}); err != nil {
+		t.Fatalf("PrintReport: %v", err)
+	}
+	if !strings.Contains(buf.String(), `"issues": []`) {
+		t.Errorf(`nil issues must encode as "issues": [], got:\n%s`, buf.String())
+	}
+}
+
+// A clean report must not emit "rules": null — SARIF declares an array.
+func TestSARIF_EmptyReportArrays(t *testing.T) {
+	rep := testReport()
+	rep.Issues = nil
+	var buf bytes.Buffer
+	if err := WriteSARIF(&buf, rep, "v0"); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{`"rules": []`, `"results": []`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("empty SARIF missing %s:\n%s", want, out)
+		}
+	}
+}
+
+// One critical finding lands on score 90 — the banner must still be crit.
+func TestHealthClass_CriticalWinsOverScore(t *testing.T) {
+	rep := testReport()
+	rep.Issues = []model.Finding{{Severity: model.SeverityCritical, Resource: "pod/x", Reason: "r"}}
+	if got := HealthClass(rep); got != "crit" {
+		t.Errorf("HealthClass = %q, want crit (score %d)", got, HealthScore(rep.Issues))
+	}
+	rep.Issues = nil
+	if got := HealthClass(rep); got != "good" {
+		t.Errorf("HealthClass(clean) = %q, want good", got)
 	}
 }
 
@@ -259,6 +302,40 @@ func TestSARIF(t *testing.T) {
 	}
 	if len(muted) != 1 || muted[0] != "test_muted" {
 		t.Errorf("suppressed must carry suppression: %+v", muted)
+	}
+}
+
+// A raw control byte makes the whole XML document unparseable.
+func TestJUnit_ControlCharsParseable(t *testing.T) {
+	rep := testReport()
+	rep.Issues[0].Message = "boom\x01\x02\nnext line"
+	var buf bytes.Buffer
+	if err := WriteJUnit(&buf, rep); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Testsuites struct {
+			Testsuite struct {
+				Testcases []struct{} `xml:"testcase"`
+			} `xml:"testsuite"`
+		} `xml:"testsuites"`
+	}
+	if err := xml.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("junit output must parse: %v\n%s", err, buf.String())
+	}
+}
+
+// Hidden rows must be announced — a silent cut looks like "that's all".
+func TestEventsTable_HiddenRowsAnnounced(t *testing.T) {
+	rows := []EventRow{
+		{Namespace: "default", Object: "Pod/a", Reason: "R1", Count: 3, Message: "m"},
+		{Namespace: "default", Object: "Pod/b", Reason: "R2", Count: 2, Message: "m"},
+		{Namespace: "default", Object: "Pod/c", Reason: "R3", Count: 1, Message: "m"},
+	}
+	var buf bytes.Buffer
+	PrintEventsTable(&buf, rows, false, 2, 120)
+	if !strings.Contains(buf.String(), "and 1 more events") {
+		t.Errorf("hidden rows must be announced:\n%s", buf.String())
 	}
 }
 

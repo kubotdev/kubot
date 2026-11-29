@@ -4,16 +4,23 @@ import (
 	"fmt"
 
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/kubotdev/kubot/internal/k8s"
 	"github.com/kubotdev/kubot/internal/model"
 )
 
-// jobFailed reports a terminally failed job: failures recorded, nothing
-// still running, nothing ever succeeded. Active or partially succeeding jobs
-// are somebody else's (usually the pod rules') problem.
+// jobFailed: only the terminal JobFailed condition — Failed>0 alone is the state between retries.
 func jobFailed(j *batchv1.Job) bool {
-	return j.Status.Failed > 0 && j.Status.Active == 0 && j.Status.Succeeded == 0
+	if j.Status.Active > 0 {
+		return false
+	}
+	for _, c := range j.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 type JobFailedRule struct{}
@@ -79,9 +86,15 @@ func (CronJobFailingRule) Run(s *k8s.Snapshot) []model.Finding {
 		if failed == nil {
 			continue
 		}
-		// A success after the failure means the schedule recovered.
+		// End, not start: with overlapping runs a success lands mid-flight of the failure.
+		failedAt := failed.CreationTimestamp
+		for _, c := range failed.Status.Conditions {
+			if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue && !c.LastProbeTime.IsZero() {
+				failedAt = c.LastProbeTime
+			}
+		}
 		if cj.Status.LastSuccessfulTime != nil &&
-			!cj.Status.LastSuccessfulTime.Before(&failed.CreationTimestamp) {
+			!cj.Status.LastSuccessfulTime.Before(&failedAt) {
 			continue
 		}
 		out = append(out, model.Finding{

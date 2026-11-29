@@ -14,7 +14,8 @@ func Collect(ctx context.Context, cs kubernetes.Interface, namespace string, tim
 	defer cancel()
 
 	snap := &Snapshot{}
-	listOpts := metav1.ListOptions{Limit: 500}
+	// No Limit: one uncapped page, or past-500 items vanish without continue tokens.
+	listOpts := metav1.ListOptions{}
 
 	failed, attempted := 0, 0
 	var firstErr error

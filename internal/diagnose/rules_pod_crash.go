@@ -17,7 +17,7 @@ const crashRecency = 15 * time.Minute
 func (PodCrashLoopRule) Run(s *k8s.Snapshot) []model.Finding {
 	var out []model.Finding
 	for _, pod := range s.Pods {
-		for _, cs := range pod.Status.ContainerStatuses {
+		for _, cs := range allContainerStatuses(&pod) {
 			waiting := ""
 			waitMsg := ""
 			if cs.State.Waiting != nil {
@@ -87,13 +87,13 @@ func (PodOOMKilledRule) Name() string { return "pod_oom_killed" }
 func (PodOOMKilledRule) Run(s *k8s.Snapshot) []model.Finding {
 	var out []model.Finding
 	for _, pod := range s.Pods {
-		for _, cs := range pod.Status.ContainerStatuses {
+		for _, cs := range allContainerStatuses(&pod) {
 			term := oomTerm(cs)
 			if term == nil {
 				continue
 			}
 			var limit string
-			for _, c := range pod.Spec.Containers {
+			for _, c := range allContainers(&pod) {
 				if c.Name == cs.Name {
 					if q, ok := c.Resources.Limits["memory"]; ok {
 						limit = q.String()
