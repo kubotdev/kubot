@@ -2,7 +2,6 @@ package diagnose
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -140,21 +139,19 @@ type DeploymentResourceRiskRule struct{}
 func (DeploymentResourceRiskRule) Name() string { return "deployment_resource_risk" }
 
 func (DeploymentResourceRiskRule) Run(s *k8s.Snapshot) []model.Finding {
-	byOwner := s.PodsByTopOwner()
 	var out []model.Finding
 	for _, d := range s.Deployments {
 		if d.Namespace == "kube-system" {
 			continue
 		}
-		pods := byOwner[d.Name]
-		if len(pods) == 0 {
-			continue
-		}
-		bare := 0
-		for _, pod := range s.Pods {
-			if pod.Namespace != d.Namespace || !inList(pods, pod.Name) {
+		// Counted here, not via PodsByTopOwner: that keys by bare name.
+		total, bare := 0, 0
+		for i := range s.Pods {
+			pod := &s.Pods[i]
+			if pod.Namespace != d.Namespace || k8s.TopOwnerName(pod) != d.Name {
 				continue
 			}
+			total++
 			for _, c := range pod.Spec.Containers {
 				if _, ok := c.Resources.Limits[corev1.ResourceMemory]; !ok {
 					bare++
@@ -162,7 +159,7 @@ func (DeploymentResourceRiskRule) Run(s *k8s.Snapshot) []model.Finding {
 				}
 			}
 		}
-		if bare*2 < len(pods) {
+		if total == 0 || bare*2 < total {
 			continue
 		}
 		out = append(out, model.Finding{
@@ -170,9 +167,9 @@ func (DeploymentResourceRiskRule) Run(s *k8s.Snapshot) []model.Finding {
 			Resource:  fmt.Sprintf("deployment/%s", d.Name),
 			Namespace: d.Namespace,
 			Reason:    "deployment_resource_risk",
-			Message:   fmt.Sprintf("%d/%d pod(s) run without a memory limit", bare, len(pods)),
+			Message:   fmt.Sprintf("%d/%d pod(s) run without a memory limit", bare, total),
 			Evidence: map[string]any{
-				"pods_total":         len(pods),
+				"pods_total":         total,
 				"pods_without_limit": bare,
 			},
 			Recommendation: "Set memory limits so one hungry pod can't take the node (and its neighbors) down with it.",
@@ -192,10 +189,6 @@ func isMirrorPod(pod *corev1.Pod) bool {
 
 func joinList(ss []string) string {
 	return strings.Join(ss, ", ")
-}
-
-func inList(ss []string, v string) bool {
-	return slices.Contains(ss, v)
 }
 
 func joinBytes(b int64) string {

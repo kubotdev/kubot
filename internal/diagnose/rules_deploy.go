@@ -14,17 +14,16 @@ type DeploymentUnavailableRule struct{}
 func (DeploymentUnavailableRule) Name() string { return "deployment_unavailable" }
 
 func (DeploymentUnavailableRule) Run(s *k8s.Snapshot) []model.Finding {
-	// Count unhealthy pods per top owner, for evidence.
-	ownerOf := map[string]string{}
-	for owner, pods := range s.PodsByTopOwner() {
-		for _, p := range pods {
-			ownerOf[p] = owner
-		}
+	// Evidence keyed by namespace: same pod name in two namespaces.
+	ownerOf := map[podID]string{}
+	for i := range s.Pods {
+		p := &s.Pods[i]
+		ownerOf[podID{p.Namespace, p.Name}] = k8s.TopOwnerName(p)
 	}
 	failingPods := map[string]int{}
 	for _, pod := range s.Pods {
 		if podUnhealthy(&pod) {
-			failingPods[ownerOf[pod.Name]]++
+			failingPods[pod.Namespace+"/"+ownerOf[podID{pod.Namespace, pod.Name}]]++
 		}
 	}
 	var out []model.Finding
@@ -57,7 +56,7 @@ func (DeploymentUnavailableRule) Run(s *k8s.Snapshot) []model.Finding {
 		if condMsg != "" {
 			ev["condition"] = truncate(condMsg, 300)
 		}
-		if n := failingPods[d.Name]; n > 0 {
+		if n := failingPods[d.Namespace+"/"+d.Name]; n > 0 {
 			ev["failing_pods"] = n
 		}
 		out = append(out, model.Finding{

@@ -107,7 +107,14 @@ func (IngressClassRule) Name() string { return "ingress_unknown_class" }
 func (IngressClassRule) Run(s *k8s.Snapshot) []model.Finding {
 	var out []model.Finding
 	for _, ing := range s.Ingresses {
-		if ing.Spec.IngressClassName == nil {
+		// Legacy ingresses use the deprecated kubernetes.io/ingress.class annotation.
+		class := ""
+		if ing.Spec.IngressClassName != nil {
+			class = *ing.Spec.IngressClassName
+		} else if ann := ing.Annotations["kubernetes.io/ingress.class"]; ann != "" {
+			class = ann
+		}
+		if class == "" {
 			if !hasDefaultClass(s) {
 				out = append(out, model.Finding{
 					Severity:       "warning",
@@ -121,7 +128,6 @@ func (IngressClassRule) Run(s *k8s.Snapshot) []model.Finding {
 			}
 			continue
 		}
-		class := *ing.Spec.IngressClassName
 		if !classExists(s, class) {
 			out = append(out, model.Finding{
 				Severity:       "warning",

@@ -99,13 +99,7 @@ func Render(rep model.Report, snap *k8s.Snapshot, hist []history.Digest, version
 		scopeLabel = "namespace " + scope
 	}
 	score := render.HealthScore(rep.Issues)
-	scoreCls := "good"
-	switch {
-	case score < 70:
-		scoreCls = "crit"
-	case score < 90:
-		scoreCls = "warn"
-	}
+	scoreCls := render.HealthClass(rep)
 
 	// Findings
 	addNav("findings", "Findings")

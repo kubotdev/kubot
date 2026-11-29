@@ -36,11 +36,11 @@ func buildTopo(snap *k8s.Snapshot, rep model.Report) topo {
 	bad := map[string]bool{}
 	for _, f := range rep.Issues {
 		if !f.Suppressed {
-			bad[f.Resource] = true
+			bad[f.Namespace+"/"+f.Resource] = true
 		}
 	}
 	isBad := func(kind, ns, name string) bool {
-		return bad[kind+"/"+name]
+		return bad[ns+"/"+kind+"/"+name]
 	}
 	// Workloads: deployments, statefulsets, daemonsets.
 	workKey := map[string]string{}
@@ -211,13 +211,24 @@ func renderTopo(t topo) string {
 		fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="#5a6472" stroke-width="1.5"/>`,
 			pa[0], pa[1], pc[0]-nw, pc[1])
 	}
-	for a, cs := range t.i2s {
-		for _, c := range cs {
+	// Sorted keys: map order would redraw edges differently every run.
+	iKeys := make([]string, 0, len(t.i2s))
+	for a := range t.i2s {
+		iKeys = append(iKeys, a)
+	}
+	sort.Strings(iKeys)
+	for _, a := range iKeys {
+		for _, c := range t.i2s[a] {
 			edge(a, c)
 		}
 	}
-	for a, cs := range t.s2w {
-		for _, c := range cs {
+	sKeys := make([]string, 0, len(t.s2w))
+	for a := range t.s2w {
+		sKeys = append(sKeys, a)
+	}
+	sort.Strings(sKeys)
+	for _, a := range sKeys {
+		for _, c := range t.s2w[a] {
 			edge(a, c)
 		}
 	}

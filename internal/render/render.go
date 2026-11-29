@@ -55,6 +55,9 @@ func UseColor(noColorFlag bool) bool {
 
 func PrintReport(w io.Writer, rep model.Report, opt Options) error {
 	if opt.JSON {
+		if rep.Issues == nil {
+			rep.Issues = []model.Finding{} // schema requires an array, never null
+		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(rep)
@@ -91,10 +94,10 @@ func PrintText(w io.Writer, rep model.Report, color bool, opt Options) error {
 
 	score := HealthScore(rep.Issues)
 	paint := st.good
-	switch {
-	case score < 70:
+	switch HealthClass(rep) {
+	case "crit":
 		paint = st.crit
-	case score < 90:
+	case "warn":
 		paint = st.warn
 	}
 	if !opt.NoScore {
@@ -160,6 +163,22 @@ func filterSev(fs []model.Finding, sev string) []model.Finding {
 		}
 	}
 	return out
+}
+
+// HealthClass: any unsuppressed critical is crit — one critical scores 90, which the buckets paint green.
+func HealthClass(rep model.Report) string {
+	if model.OverallStatus(rep.Issues) == "critical" {
+		return "crit"
+	}
+	score := HealthScore(rep.Issues)
+	switch {
+	case score < 70:
+		return "crit"
+	case score < 90:
+		return "warn"
+	default:
+		return "good"
+	}
 }
 
 func HealthScore(fs []model.Finding) int {

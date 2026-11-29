@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
@@ -35,8 +36,9 @@ func PrintEventsTable(w io.Writer, rows []EventRow, color bool, maxRows, width i
 		return rows[i].Object < rows[j].Object
 	})
 	shown := rows
+	hidden := 0
 	if maxRows > 0 && len(rows) > maxRows {
-		shown = rows[:maxRows]
+		shown, hidden = rows[:maxRows], len(rows)-maxRows
 	}
 	msgWidth := 100
 	if width > 0 {
@@ -63,10 +65,14 @@ func PrintEventsTable(w io.Writer, rows []EventRow, color bool, maxRows, width i
 			cutMiddle(r.Object, evObject),
 			cutEnd(r.Reason, evReason),
 			fmt.Sprintf("x%d", r.Count),
-			cutEnd(r.Message, msgWidth),
+			// A newline here would clip the row to one line.
+			cutEnd(strings.Join(strings.Fields(r.Message), " "), msgWidth),
 		)
 	}
 	fmt.Fprintln(w, t.Render())
+	if hidden > 0 {
+		fmt.Fprintf(w, "%s\n", styler{on: color}.dim(fmt.Sprintf("… and %d more events (top %d shown)", hidden, len(shown))))
+	}
 }
 
 func cutEnd(s string, n int) string {

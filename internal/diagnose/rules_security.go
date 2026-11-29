@@ -24,7 +24,7 @@ func (PodHostAccessRule) Run(s *k8s.Snapshot) []model.Finding {
 		}
 		var breaks []string
 		var who []string
-		for _, c := range pod.Spec.Containers {
+		for _, c := range allContainers(&pod) {
 			if c.SecurityContext != nil && c.SecurityContext.Privileged != nil && *c.SecurityContext.Privileged {
 				if !containsStr(breaks, "privileged") {
 					breaks = append(breaks, "privileged")
